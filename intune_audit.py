@@ -12,7 +12,7 @@ Sections
 Requires: az login (Global Reader or Intune Reader + CA read access)
 """
 
-VERSION = "1.0.0"
+VERSION = "1.0.1"
 
 import argparse, csv, json, os, subprocess, sys
 from collections import namedtuple
@@ -137,14 +137,18 @@ def is_broad_target(assignment):
 # ── data collection ──────────────────────────────────────────────────────
 
 def fetch_all():
-    data = {"_name_cache": {}}
+    data = {"_name_cache": {}, "_denied": set()}
+    denied = data["_denied"]
     print(f"\n{BLD}Collecting Intune data via Graph API ...{RST}\n")
 
     # Role definitions
     print(f"  {WHT}Fetching Intune role definitions ...{RST}")
-    data["role_defs"] = graph_all(
+    rd = graph_all(
         "deviceManagement/roleDefinitions?$select=id,displayName,isBuiltIn",
-        "role definitions") or []
+        "role definitions")
+    if rd is None:
+        denied.add("role_defs")
+    data["role_defs"] = rd or []
 
     # Role assignments (try expand, fallback without)
     print(f"  {WHT}Fetching Intune role assignments ...{RST}")
@@ -154,29 +158,40 @@ def fetch_all():
         "role assignments")
     if ra is None:
         ra = graph_all("deviceManagement/roleAssignments",
-                       "role assignments (no expand)") or []
-    data["role_assignments"] = ra
+                       "role assignments (no expand)")
+    if ra is None:
+        denied.add("role_assignments")
+    data["role_assignments"] = ra or []
 
     # Scope tags (beta)
     print(f"  {WHT}Fetching scope tags ...{RST}")
-    data["scope_tags"] = graph_all(
+    st = graph_all(
         "https://graph.microsoft.com/beta/deviceManagement/roleScopeTags"
-        "?$select=id,displayName", "scope tags") or []
+        "?$select=id,displayName", "scope tags")
+    if st is None:
+        denied.add("scope_tags")
+    data["scope_tags"] = st or []
 
     # Managed devices
     print(f"  {WHT}Fetching managed devices ...{RST}")
-    data["devices"] = graph_all(
+    dev = graph_all(
         "deviceManagement/managedDevices"
         "?$select=id,deviceName,operatingSystem,osVersion,complianceState,"
         "lastSyncDateTime,managementAgent,ownerType,userPrincipalName",
-        "managed devices") or []
+        "managed devices")
+    if dev is None:
+        denied.add("devices")
+    data["devices"] = dev or []
 
     # Compliance policies + per-policy assignments
     print(f"  {WHT}Fetching compliance policies ...{RST}")
     policies = graph_all(
         "deviceManagement/deviceCompliancePolicies"
         "?$select=id,displayName,createdDateTime",
-        "compliance policies") or []
+        "compliance policies")
+    if policies is None:
+        denied.add("compliance_policies")
+    policies = policies or []
     if policies:
         print(f"  {WHT}Fetching policy assignments ({len(policies)} policies) ...{RST}")
         for p in policies:
@@ -188,6 +203,7 @@ def fetch_all():
     # Tenant compliance settings (secureByDefault)
     print(f"  {WHT}Fetching tenant compliance settings ...{RST}")
     settings = {}
+    dm2 = None
     dm = graph("deviceManagement", "device management")
     if dm and isinstance(dm.get("settings"), dict):
         settings = dm["settings"]
@@ -196,6 +212,8 @@ def fetch_all():
                     "device management (beta)")
         if dm2 and isinstance(dm2.get("settings"), dict):
             settings = dm2["settings"]
+    if dm is None and dm2 is None:
+        denied.add("compliance_settings")
     data["compliance_settings"] = settings
 
     # Conditional Access policies (v1.0 then beta fallback)
@@ -212,7 +230,10 @@ def fetch_all():
         "https://graph.microsoft.com/beta/"
         "deviceManagement/deviceManagementScripts"
         "?$select=id,displayName,runAsAccount,enforceSignatureCheck,fileName",
-        "PowerShell scripts") or []
+        "PowerShell scripts")
+    if ps is None:
+        denied.add("ps_scripts")
+    ps = ps or []
     if ps:
         print(f"  {WHT}Fetching script assignments ({len(ps)} scripts) ...{RST}")
         for s in ps:
@@ -228,7 +249,10 @@ def fetch_all():
         "https://graph.microsoft.com/beta/"
         "deviceManagement/deviceShellScripts"
         "?$select=id,displayName,runAsAccount,fileName",
-        "shell scripts") or []
+        "shell scripts")
+    if sh is None:
+        denied.add("sh_scripts")
+    sh = sh or []
     if sh:
         for s in sh:
             a = graph(f"https://graph.microsoft.com/beta/"
@@ -244,7 +268,10 @@ def fetch_all():
         "deviceManagement/deviceHealthScripts"
         "?$select=id,displayName,publisher,runAsAccount,"
         "enforceSignatureCheck,isGlobalScript",
-        "remediations") or []
+        "remediations")
+    if rem is None:
+        denied.add("remediations")
+    rem = rem or []
     custom_rem = [r for r in rem if not r.get("isGlobalScript", False)]
     if custom_rem:
         print(f"  {WHT}Fetching remediation assignments ({len(custom_rem)} custom) ...{RST}")
@@ -257,8 +284,11 @@ def fetch_all():
 
     # Mobile apps + selective assignment fetch
     print(f"  {WHT}Fetching applications ...{RST}")
-    apps = graph_all("deviceManagement/mobileApps?$select=id,displayName,publisher",
-                     "mobile apps") or []
+    apps = graph_all("deviceAppManagement/mobileApps?$select=id,displayName,publisher",
+                     "mobile apps")
+    if apps is None:
+        denied.add("apps")
+    apps = apps or []
     code_kw = {"win32lob", "lob", "dmg", "appx", "universal"}
     audit_apps = []
     for a in apps:
@@ -269,7 +299,7 @@ def fetch_all():
     if audit_apps:
         print(f"  {WHT}Fetching app assignments ({len(audit_apps)} custom/LOB apps) ...{RST}")
         for a in audit_apps:
-            asn = graph(f"deviceManagement/mobileApps/{a['id']}/assignments",
+            asn = graph(f"deviceAppManagement/mobileApps/{a['id']}/assignments",
                         f"app: {a.get('displayName','')[:30]}")
             a["_assignments"] = asn.get("value", []) if asn else []
     data["apps"] = apps
@@ -286,15 +316,27 @@ def a01(data):
     print(f"  {BLU}Identifies who holds Intune administrative roles and whether "
           f"those assignments are scoped or unrestricted.{RST}\n")
     findings = []
+    denied = data.get("_denied", set())
     assignments = data.get("role_assignments", [])
     cache = data["_name_cache"]
 
-    if not assignments:
-        print(f"  {WHT}No Intune role assignments found or access denied.{RST}\n")
+    if "role_assignments" in denied:
+        print(f"  {WHT}Access denied: could not read Intune role assignments.{RST}\n")
+        data["_broad_admins"] = []
         findings.append(Finding(1, "INFO", _ft(1, "INFO"),
-            "No Intune role assignments were returned by the API.",
-            "deviceManagement/roleAssignments returned no results.",
-            "Verify manually: search 'Roles' in the Intune admin center (intune.microsoft.com).",
+            "Could not audit Intune role assignments due to insufficient API permissions.",
+            "deviceManagement/roleAssignments returned access denied.",
+            "Verify manually: search 'Roles' in the Intune admin center (intune.microsoft.com). "
+            "CLI: az rest --method GET --url \"https://graph.microsoft.com/v1.0/deviceManagement/roleAssignments\"",
+            "N/A"))
+        return findings
+
+    if not assignments:
+        print(f"  {WHT}No Intune role assignments found.{RST}\n")
+        findings.append(Finding(1, "INFO", _ft(1, "INFO"),
+            "No custom Intune role assignments exist. Only default built-in roles are active.",
+            "deviceManagement/roleAssignments returned an empty list.",
+            "No action required.",
             "N/A"))
         return findings
 
@@ -367,14 +409,25 @@ def a02(data):
     print(f"  {BLU}Reviews managed device platforms, compliance state, and identifies "
           f"stale devices that have not checked in recently.{RST}\n")
     findings = []
+    denied = data.get("_denied", set())
     devices = data.get("devices", [])
 
-    if not devices:
-        print(f"  {WHT}No managed devices found or access denied.{RST}\n")
+    if "devices" in denied:
+        print(f"  {WHT}Access denied: could not read managed devices.{RST}\n")
         findings.append(Finding(2, "INFO", _ft(2, "INFO"),
-            "No Intune-managed devices were returned.",
-            "deviceManagement/managedDevices returned no results.",
-            "Verify: search 'All devices' in the Intune admin center.",
+            "Could not audit device inventory due to insufficient API permissions.",
+            "deviceManagement/managedDevices returned access denied.",
+            "Verify manually: search 'All devices' in the Intune admin center (intune.microsoft.com). "
+            "CLI: az rest --method GET --url \"https://graph.microsoft.com/v1.0/deviceManagement/managedDevices\"",
+            "N/A"))
+        return findings
+
+    if not devices:
+        print(f"  {WHT}No managed devices found.{RST}\n")
+        findings.append(Finding(2, "INFO", _ft(2, "INFO"),
+            "No Intune-managed devices exist in the tenant.",
+            "deviceManagement/managedDevices returned an empty list.",
+            "If devices should be enrolled, verify Intune enrollment configuration.",
             "N/A"))
         return findings
 
@@ -448,9 +501,21 @@ def a03(data):
     print(f"  {BLU}Checks whether compliance policies cover all device platforms and "
           f"whether the tenant default marks unmanaged devices as compliant.{RST}\n")
     findings = []
+    denied = data.get("_denied", set())
     policies = data.get("compliance_policies", [])
     settings = data.get("compliance_settings", {})
     devices = data.get("devices", [])
+
+    if "compliance_policies" in denied and "compliance_settings" in denied:
+        print(f"  {WHT}Access denied: could not read compliance policies or settings.{RST}\n")
+        findings.append(Finding(3, "INFO", _ft(3, "INFO"),
+            "Could not audit compliance policies due to insufficient API permissions.",
+            "deviceManagement/deviceCompliancePolicies and deviceManagement settings "
+            "both returned access denied.",
+            "Verify manually: search 'Compliance' in the Intune admin center (intune.microsoft.com). "
+            "CLI: az rest --method GET --url \"https://graph.microsoft.com/v1.0/deviceManagement/deviceCompliancePolicies\"",
+            "N/A"))
+        return findings
 
     sbd = settings.get("secureByDefault")
     data["_secure_by_default"] = sbd
@@ -492,14 +557,21 @@ def a03(data):
     for u in uncovered:
         print(f"  {ORG}No compliance policy for platform: {u}{RST}")
 
-    if not policies:
+    if not policies and "compliance_policies" not in denied:
         findings.append(Finding(3, "CRITICAL", _ft(3, "CRITICAL"),
             "No compliance policies are deployed in the tenant. Device compliance "
             "is determined solely by the tenant default setting.",
-            "deviceManagement/deviceCompliancePolicies returned no results.",
+            "deviceManagement/deviceCompliancePolicies returned an empty list, "
+            "confirming no policies are deployed.",
             "Create compliance policies for each managed platform. "
             "Search 'Compliance' in the Intune admin center.",
             ["No compliance policies deployed"]))
+    elif not policies and "compliance_policies" in denied:
+        findings.append(Finding(3, "INFO", _ft(3, "INFO"),
+            "Could not read compliance policies due to access denied.",
+            "deviceManagement/deviceCompliancePolicies returned access denied.",
+            "Verify manually: search 'Compliance' in the Intune admin center.",
+            "N/A"))
     elif sbd is False:
         covered = ", ".join(platform_map.keys()) or "no platforms"
         findings.append(Finding(3, "HIGH", _ft(3, "HIGH"),
@@ -628,6 +700,10 @@ def a05(data):
     print(f"  {BLU}Identifies scripts and proactive remediations deployed to managed "
           f"devices, their targeting scope, and execution context.{RST}\n")
     findings = []
+    denied = data.get("_denied", set())
+
+    # Check if ALL script endpoints were denied
+    scripts_denied = all(k in denied for k in ("ps_scripts", "sh_scripts", "remediations"))
 
     all_scripts = []
     for s in data.get("ps_scripts", []):
@@ -642,6 +718,17 @@ def a05(data):
             all_scripts.append(r)
 
     data["_broad_scripts"] = []
+
+    if not all_scripts and scripts_denied:
+        print(f"  {WHT}Access denied: could not read scripts or remediations.{RST}\n")
+        findings.append(Finding(5, "INFO", _ft(5, "INFO"),
+            "Could not audit scripts and remediations due to insufficient API permissions.",
+            "deviceManagementScripts, deviceShellScripts, and deviceHealthScripts "
+            "all returned access denied.",
+            "Verify manually: search 'Scripts' and 'Remediations' in the Intune admin center. "
+            "CLI: az rest --method GET --url \"https://graph.microsoft.com/beta/deviceManagement/deviceManagementScripts\"",
+            "N/A"))
+        return findings
 
     if not all_scripts:
         print(f"  {WHT}No custom scripts or remediations deployed.{RST}\n")
@@ -714,15 +801,26 @@ def a06(data):
     print(f"  {BLU}Reviews application deployments for broad required installs that "
           f"could serve as code execution paths across managed endpoints.{RST}\n")
     findings = []
+    denied = data.get("_denied", set())
     apps = data.get("apps", [])
     audit_apps = data.get("_audit_apps", [])
 
-    if not apps:
-        print(f"  {WHT}No applications found or access denied.{RST}\n")
+    if "apps" in denied:
+        print(f"  {WHT}Access denied: could not read applications.{RST}\n")
         findings.append(Finding(6, "INFO", _ft(6, "INFO"),
-            "No applications returned from the API.",
-            "deviceManagement/mobileApps returned no results.",
-            "Verify: search 'All apps' in the Intune admin center.",
+            "Could not audit application deployments due to insufficient API permissions.",
+            "deviceAppManagement/mobileApps returned access denied.",
+            "Verify manually: search 'All apps' in the Intune admin center (intune.microsoft.com). "
+            "CLI: az rest --method GET --url \"https://graph.microsoft.com/v1.0/deviceAppManagement/mobileApps\"",
+            "N/A"))
+        return findings
+
+    if not apps:
+        print(f"  {WHT}No applications found.{RST}\n")
+        findings.append(Finding(6, "INFO", _ft(6, "INFO"),
+            "No applications exist in the tenant.",
+            "deviceAppManagement/mobileApps returned an empty list.",
+            "No action required.",
             "N/A"))
         return findings
 
