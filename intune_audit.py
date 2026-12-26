@@ -9,12 +9,17 @@ Sections
   5  Script and Remediation Deployment
   6  Application Deployment Scope
 
-Requires: az login (Global Reader or Intune Reader + CA read access)
+Requires: az login (Global Reader or Intune Reader + CA read access).
+If az rest cannot reach Intune endpoints (common — its token lacks Intune
+scopes), the tool automatically switches to device-code auth so you log in
+via browser and get a token with full Graph scopes.  Your existing az login
+session is not affected.
 """
 
-VERSION = "1.0.1"
+VERSION = "1.1.0"
 
-import argparse, csv, json, os, subprocess, sys
+import argparse, csv, json, os, subprocess, sys, time
+import urllib.request, urllib.parse, urllib.error
 from collections import namedtuple
 from datetime import datetime, timezone, timedelta
 
@@ -28,6 +33,16 @@ Finding = namedtuple("Finding",
 
 verbose = False
 STALE_DAYS = 30
+
+# ── device-code auth ────────────────────────────────────────────────────
+_GRAPH_CLIENT = "14d82eec-204b-4c2f-b7e8-296a70dab67e"   # MS Graph PowerShell
+_GRAPH_SCOPES = ("DeviceManagementConfiguration.Read.All "
+                 "DeviceManagementApps.Read.All "
+                 "DeviceManagementRBAC.Read.All "
+                 "DeviceManagementManagedDevices.Read.All "
+                 "DeviceManagementServiceConfig.Read.All "
+                 "Policy.Read.All Directory.Read.All")
+_access_token = None
 
 FINDING_TITLES = {
     (1,"CRITICAL"): "Unrestricted Intune Administrator Assignment",
@@ -78,21 +93,46 @@ def graph(url, label=""):
     full = url if url.startswith("http") else f"https://graph.microsoft.com/v1.0/{url}"
     if verbose:
         print(f"  {WHT}API: {full}{RST}")
+    if _access_token:
+        return _graph_http(full, label)
+    return _graph_azrest(full, label)
+
+def _graph_http(full, label):
+    req = urllib.request.Request(full)
+    req.add_header("Authorization", f"Bearer {_access_token}")
+    try:
+        resp = urllib.request.urlopen(req, timeout=120)
+        return json.loads(resp.read())
+    except urllib.error.HTTPError as e:
+        body = e.read().decode("utf-8", errors="replace")
+        if e.code in (401, 403):
+            print(f"  {WHT}Access denied: {label or full}{RST}")
+        elif e.code == 400:
+            if verbose:
+                print(f"  {WHT}Bad request: {label or full}: {body[:120]}{RST}")
+        else:
+            print(f"  {WHT}API error ({e.code}): {label or full}: {body[:120]}{RST}")
+        return None
+    except Exception as exc:
+        print(f"  {WHT}Request error: {label or full}: {exc}{RST}")
+        return None
+
+def _graph_azrest(full, label):
     out, err, rc = run(f'az rest --method GET --url "{full}"')
     if rc != 0 or not out:
         msg = err or "(no response)"
         if "Forbidden" in msg or "Authorization_RequestDenied" in msg:
-            print(f"  {WHT}Access denied: {label or url}{RST}")
+            print(f"  {WHT}Access denied: {label or full}{RST}")
         elif "Request_BadRequest" in msg or "BadRequest" in msg:
             if verbose:
-                print(f"  {WHT}Bad request: {label or url}: {msg[:120]}{RST}")
+                print(f"  {WHT}Bad request: {label or full}: {msg[:120]}{RST}")
         else:
-            print(f"  {WHT}API error: {label or url}: {msg[:120]}{RST}")
+            print(f"  {WHT}API error: {label or full}: {msg[:120]}{RST}")
         return None
     try:
         return json.loads(out)
     except json.JSONDecodeError:
-        print(f"  {WHT}JSON parse error: {label or url}{RST}")
+        print(f"  {WHT}JSON parse error: {label or full}{RST}")
         return None
 
 def graph_all(url, label="", top=100):
@@ -134,12 +174,93 @@ def is_broad_target(assignment):
     tt = target.get("@odata.type", "")
     return "allDevices" in tt or "allLicensedUsers" in tt
 
+# ── device-code authentication ──────────────────────────────────────────
+
+def _get_tenant_id():
+    out, _, rc = run("az account show --query tenantId -o tsv")
+    return out.strip() if rc == 0 and out.strip() else None
+
+def _device_code_auth(tenant_id):
+    global _access_token
+    body = urllib.parse.urlencode({
+        "client_id": _GRAPH_CLIENT,
+        "scope": _GRAPH_SCOPES,
+    }).encode()
+    try:
+        resp = urllib.request.urlopen(
+            urllib.request.Request(
+                f"https://login.microsoftonline.com/{tenant_id}/oauth2/v2.0/devicecode",
+                data=body),
+            timeout=30)
+        dc = json.loads(resp.read())
+    except Exception as exc:
+        print(f"  {RED}Could not start device code flow: {exc}{RST}")
+        return False
+
+    print(f"\n  {YEL}Open a browser and go to:{RST} {BLD}{dc['verification_uri']}{RST}")
+    print(f"  {YEL}Enter code:{RST}              {BLD}{dc['user_code']}{RST}")
+    print(f"  {WHT}Waiting for authentication ...{RST}\n")
+
+    token_url = f"https://login.microsoftonline.com/{tenant_id}/oauth2/v2.0/token"
+    interval = dc.get("interval", 5)
+    deadline = time.time() + dc.get("expires_in", 900)
+    while time.time() < deadline:
+        time.sleep(interval)
+        body = urllib.parse.urlencode({
+            "grant_type": "urn:ietf:params:oauth:grant-type:device_code",
+            "client_id": _GRAPH_CLIENT,
+            "device_code": dc["device_code"],
+        }).encode()
+        try:
+            resp = urllib.request.urlopen(
+                urllib.request.Request(token_url, data=body), timeout=30)
+            _access_token = json.loads(resp.read())["access_token"]
+            print(f"  {GRN}Authenticated successfully.{RST}\n")
+            return True
+        except urllib.error.HTTPError as e:
+            err_body = e.read().decode("utf-8", errors="replace")
+            try:
+                err_json = json.loads(err_body)
+            except json.JSONDecodeError:
+                err_json = {}
+            err = err_json.get("error", "")
+            if err == "authorization_pending":
+                continue
+            if err == "slow_down":
+                interval += 5
+                continue
+            print(f"  {RED}Auth error: {err_json.get('error_description', err)[:200]}{RST}")
+            return False
+    print(f"  {RED}Authentication timed out.{RST}")
+    return False
+
 # ── data collection ──────────────────────────────────────────────────────
 
 def fetch_all():
     data = {"_name_cache": {}, "_denied": set()}
     denied = data["_denied"]
     print(f"\n{BLD}Collecting Intune data via Graph API ...{RST}\n")
+
+    # Probe Intune access — if az rest fails, switch to device-code auth
+    print(f"  {WHT}Testing Intune API access ...{RST}")
+    probe_out, _, probe_rc = run(
+        'az rest --method GET --url '
+        '"https://graph.microsoft.com/v1.0/deviceManagement/roleDefinitions'
+        '?$top=1&$select=id"')
+    if probe_rc != 0 or not probe_out:
+        print(f"  {WHT}az rest cannot reach Intune endpoints "
+              f"— switching to device code auth.{RST}")
+        tid = _get_tenant_id()
+        if not tid:
+            print(f"  {RED}Cannot determine tenant ID. "
+                  f"Verify 'az account show' works.{RST}")
+            sys.exit(1)
+        if not _device_code_auth(tid):
+            print(f"  {RED}Authentication failed. Cannot proceed.{RST}")
+            sys.exit(1)
+    else:
+        if verbose:
+            print(f"  {GRN}Intune API accessible via az rest.{RST}")
 
     # Role definitions
     print(f"  {WHT}Fetching Intune role definitions ...{RST}")

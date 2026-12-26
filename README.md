@@ -1,6 +1,8 @@
 # intune_audit.py
 
-Intune device and policy audit tool for cloud security assessments (Section 13 of the runbook). Queries Microsoft Graph API via `az rest` to analyze Intune RBAC roles, managed device health, compliance policy coverage, Conditional Access integration, script/remediation deployments, and application deployment scope.
+Intune device and policy audit tool for cloud security assessments (Section 13 of the runbook). Queries Microsoft Graph API to analyze Intune RBAC roles, managed device health, compliance policy coverage, Conditional Access integration, script/remediation deployments, and application deployment scope.
+
+**v1.1.0 — Device Code Authentication.** The `az rest` CLI token does not carry Intune-specific Graph scopes, so most `deviceManagement/*` endpoints return access denied even when the account can see everything in the Intune admin center. The tool now detects this automatically at startup. When `az rest` fails the first Intune probe, it switches to OAuth2 device code flow: you get a one-time code and a URL, authenticate in any browser, and the tool gets a token with the full Graph scopes your account has. Your existing `az login` session is not touched, and all other tools keep using `az rest` as before.
 
 ## Sections
 
@@ -19,8 +21,9 @@ Intune device and policy audit tool for cloud security assessments (Section 13 o
 ## Requirements
 
 - `az login` with Global Reader or Intune Reader role (plus CA read access)
-- Python 3.8+
+- Python 3.8+ (no pip dependencies — uses only stdlib)
 - Some endpoints use the Graph API beta channel (scripts, remediations, scope tags)
+- If `az rest` cannot reach Intune endpoints, the tool uses the **Microsoft Graph PowerShell** app registration (`14d82eec-...`) for device code auth. This app is pre-consented in most M365 tenants. If your tenant blocks it, an admin can consent via Entra admin center under Enterprise Applications.
 
 ## Usage
 
